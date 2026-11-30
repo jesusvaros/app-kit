@@ -97,7 +97,7 @@ export type Analytics = {
     isEnabled: () => boolean;
     /** A route as an event prop: ids, handles and numbers out, so screens group together. */
     screenName: (path: string) => string;
-    /** window error / unhandledrejection → `error { message ≤ 200, where }`. Returns the function that stops it. */
+    /** window error / unhandledrejection → `error` (an ErrorReport: message, where, kind, type, code?, stack?, source?). Returns the function that stops it. */
     captureErrors: (options?: CaptureErrorsOptions) => () => void;
     /** The current session id. */
     sessionId: () => string;
@@ -112,4 +112,25 @@ export declare const screenName: (path: string) => string;
 export declare const randomUuid: () => string;
 /** AnalyticsStorage over a Web Storage (localStorage by default), as JSON. */
 export declare const webStorage: (storage?: Pick<Storage, "getItem" | "setItem"> | null) => AnalyticsStorage;
+/** Text that is safe to send: emails, URL query strings and long tokens out. */
+export declare const redactErrorText: (text: string) => string;
+/** What an `error` event carries: all flat strings, so trimProps keeps them. */
+export type ErrorReport = {
+    /** `TypeError: x is undefined`, `AbortError: …`, `object{keys}`… Never empty. ≤ 200. */
+    message: string;
+    /** The screen. ≤ 80. */
+    where: string;
+    /** `exception` (window error) or `rejection` (unhandledrejection). */
+    kind: 'exception' | 'rejection';
+    /** Constructor or DOMException name, or the typeof: tells apart an Error, a PostgrestError, a string, an Event… */
+    type: string;
+    /** `.code` or `.status` when there is one (PostgREST, Capacitor, HTTP). ≤ 40. */
+    code?: string;
+    /** The first frames of the stack, without query strings. ≤ 400. */
+    stack?: string;
+    /** file:line:col of a window error. ≤ 120. */
+    source?: string;
+};
+/** A thrown value (an Error, a string, a Supabase error object, an Event…) as the props of an `error` event. */
+export declare const describeError: (value: unknown, kind: ErrorReport["kind"], where: string) => ErrorReport;
 export declare const createAnalytics: (config: AnalyticsConfig) => Analytics;
