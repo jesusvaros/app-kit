@@ -83,20 +83,113 @@ const pageLifecycle = (state) => {
         };
     };
 };
+const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+// A URL's query string, up to its end or a stack frame's :line:col.
+const QUERY_STRING = /\?[^\s'")\]]*?(?=:\d+(?::\d+)?(?=[\s'")\]]|$)|[\s'")\]]|$)/g;
+// 32+ characters of base64url-ish text with letters and digits: a JWT, an API
+// key, a signed-URL token, a uuid (a word repeated is not one).
+const LONG_TOKEN = /(?<![A-Za-z0-9_\-.])(?=[A-Za-z0-9_\-.]*\d)(?=[A-Za-z0-9_\-.]*[A-Za-z])[A-Za-z0-9_\-.]{32,}(?![A-Za-z0-9_\-.])/g;
+const EXTENSION_SCRIPT = /(?:chrome|moz|safari-web|ms-browser)-extension:\/\//;
+/** Text that is safe to send: emails, URL query strings and long tokens out. */
+export const redactErrorText = (text) => text.replace(EMAIL, '[email]').replace(QUERY_STRING, '').replace(LONG_TOKEN, '[token]');
+const MAX_MESSAGE = 200;
+const MAX_STACK = 400;
+const MAX_SOURCE = 120;
+const MAX_CODE = 40;
+const typeOf = (value) => {
+    if (value === null)
+        return 'null';
+    if (typeof value !== 'object' && typeof value !== 'function')
+        return typeof value;
+    if (Array.isArray(value))
+        return 'array';
+    const name = value.constructor?.name;
+    if (typeof name === 'string' && name && name !== 'Object')
+        return name;
+    const own = value.name;
+    return typeof own === 'string' && own ? own : 'object';
+};
+const codeOf = (value) => {
+    if (!value || typeof value !== 'object')
+        return undefined;
+    const { code, status } = value;
+    const pick = typeof code === 'string' || typeof code === 'number' ? code : status;
+    if (typeof pick === 'number' && Number.isFinite(pick))
+        return String(pick);
+    if (typeof pick === 'string' && pick)
+        return redactErrorText(pick).slice(0, MAX_CODE);
+    return undefined;
+};
+const stackOf = (value, message) => {
+    const stack = value && typeof value === 'object' ? value.stack : undefined;
+    if (typeof stack !== 'string' || !stack.trim())
+        return undefined;
+    const lines = stack
+        .split('\n')
+        .map(line => line.trim())
+        .filter(Boolean);
+    // V8 repeats "Name: message" as the first line; keep only the frames.
+    const frames = lines[0] && message.startsWith(lines[0].slice(0, 40)) ? lines.slice(1) : lines;
+    const text = frames.slice(0, 4).join('\n');
+    return text ? redactErrorText(text).slice(0, MAX_STACK) : undefined;
+};
 const messageOf = (value) => {
     if (value instanceof Error)
-        return value.message ? `${value.name}: ${value.message}` : value.name;
+        return value.message ? `${value.name}: ${value.message}` : `${value.name} (empty message)`;
     if (typeof value === 'string')
-        return value;
-    if (value && typeof value === 'object' && typeof value.message === 'string')
-        return value.message;
-    try {
+        return value || '(empty string)';
+    if (value === null || value === undefined)
         return String(value);
+    if (typeof value !== 'object')
+        return String(value);
+    const { message, name } = value;
+    if (typeof message === 'string') {
+        const prefix = typeof name === 'string' && name ? `${name}: ` : '';
+        return message ? `${prefix}${message}` : `${typeOf(value)} (empty message)`;
+    }
+    if (typeof Event !== 'undefined' && value instanceof Event) {
+        const target = value.target;
+        const on = typeof target?.tagName === 'string' ? target.tagName.toLowerCase() : target?.constructor?.name;
+        return `${value.type} event${typeof on === 'string' && on ? ` on ${on}` : ''}`;
+    }
+    if (Array.isArray(value))
+        return `array(${value.length})`;
+    const keys = Object.keys(value);
+    return `object{${keys.slice(0, 8).join(',')}}`;
+};
+/** A thrown value (an Error, a string, a Supabase error object, an Event…) as the props of an `error` event. */
+export const describeError = (value, kind, where) => {
+    let message = 'unknown';
+    try {
+        message = redactErrorText(messageOf(value)) || 'unknown';
     }
     catch {
-        return 'unknown';
+        // A getter that throws, a proxy…: the type still tells something.
     }
+    const report = { message: message.slice(0, MAX_MESSAGE), where: where.slice(0, 80), kind, type: 'unknown' };
+    try {
+        report.type = typeOf(value).slice(0, 60);
+        const code = codeOf(value);
+        if (code !== undefined)
+            report.code = code;
+        const stack = stackOf(value, message);
+        if (stack)
+            report.stack = stack;
+    }
+    catch {
+        // Same: never let describing an error throw.
+    }
+    return report;
 };
+const sourceOf = (event) => {
+    if (typeof event.filename !== 'string' || !event.filename)
+        return undefined;
+    const file = redactErrorText(event.filename);
+    const position = typeof event.lineno === 'number' && event.lineno ? `:${event.lineno}${typeof event.colno === 'number' ? `:${event.colno}` : ''}` : '';
+    return `${file}${position}`.slice(0, MAX_SOURCE);
+};
+/** Thrown by a browser extension's script, not by the app. */
+const fromExtension = (report) => EXTENSION_SCRIPT.test(`${report.source ?? ''}\n${report.stack ?? ''}`);
 export const createAnalytics = (config) => {
     const rpc = config.rpc ?? 'track_events';
     const deviceKey = config.keys?.device ?? 'analytics:device';
@@ -330,20 +423,24 @@ export const createAnalytics = (config) => {
                 return '';
             }
         };
-        const report = (raw) => {
-            const message = (messageOf(raw) || 'unknown').slice(0, 200);
-            const place = where().slice(0, 80);
-            const key = `${message}\n${place}`;
+        const report = (raw, kind, source) => {
+            const details = describeError(raw, kind, where());
+            if (source)
+                details.source = source;
+            // Not ours: a browser extension injected into the page.
+            if (fromExtension(details))
+                return;
+            const key = `${details.message}\n${details.where}`;
             if (seen.has(key) || seen.size >= maxPerSession)
                 return;
             seen.add(key);
-            track('error', { message, where: place });
+            track('error', details);
         };
         const onError = (event) => {
             const e = event;
-            report(e.error ?? e.message);
+            report(e.error ?? e.message, 'exception', sourceOf(e));
         };
-        const onRejection = (event) => report(event.reason);
+        const onRejection = (event) => report(event.reason, 'rejection');
         target.addEventListener('error', onError);
         target.addEventListener('unhandledrejection', onRejection);
         return () => {

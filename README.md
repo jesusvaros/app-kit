@@ -88,8 +88,19 @@ cuándo pasa a segundo plano. Mismo contrato que Lanuki (ADR-157).
     ni envía nada. `isEnabled` se lee al crear: hasta que contesta no se envía
     nada y `false` tira lo encolado.
   - `captureErrors({ where?, target?, maxPerSession = 20 })`: `error` y
-    `unhandledrejection` de `window` → `error { message ≤ 200, where }` (por
-    defecto `where` es la pantalla actual). Devuelve la función que lo para.
+    `unhandledrejection` de `window` → `error { message ≤ 200, where, kind,
+    type, code?, stack?, source? }` (por defecto `where` es la pantalla
+    actual). `kind` es `exception` o `rejection`; `type` el constructor o
+    nombre de lo lanzado (`TypeError`, `PostgrestError`, `DOMException`,
+    `string`, `Event`…), así nunca llega un mensaje vacío: un objeto sin
+    `message` se describe por sus claves (`object{status,data}`), un string
+    vacío como `(empty string)`. `code` es `.code` o `.status`; `stack` los
+    primeros frames y `source` el `fichero:línea:col` del error. Emails,
+    query strings de URLs y tokens largos salen de todo el texto
+    (`redactErrorText`); los errores de extensiones del navegador
+    (`chrome-extension://`…) no se envían. `describeError(value, kind, where)`
+    está exportado para describir un error capturado a mano. Devuelve la
+    función que lo para.
   - `screenName(path)`: la ruta sin uuids, @usuarios ni números, para agrupar.
   - `sessionId()`, `deviceId()`, `isEnabled()`, `dispose()`.
 - `webStorage(localStorage?)`: `storage` sobre Web Storage, en JSON.

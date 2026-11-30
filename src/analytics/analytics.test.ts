@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createAnalytics, isValidEventName, propsBytes, randomUuid, screenName, trimProps, webStorage, type AnalyticsConfig, type AnalyticsEvent } from './index.js';
+import { createAnalytics, describeError, isValidEventName, propsBytes, randomUuid, redactErrorText, screenName, trimProps, webStorage, type AnalyticsConfig, type AnalyticsEvent } from './index.js';
 
 const memoryStorage = (initial: Record<string, unknown> = {}) => {
   const data = new Map<string, unknown>(Object.entries(initial));
@@ -420,23 +420,80 @@ describe('sessions', () => {
 describe('captureErrors', () => {
   const fire = (target: EventTarget, type: string, fields: Record<string, unknown>) => target.dispatchEvent(Object.assign(new Event(type), fields));
 
-  it('reports window errors and unhandled rejections', async () => {
+  it('reports window errors and unhandled rejections with their kind and type', async () => {
     const { analytics, supabase } = setup();
     const target = new EventTarget();
     analytics.captureErrors({ target, where: () => '/event/:id' });
-    fire(target, 'error', { error: new TypeError('x is undefined'), message: 'Uncaught TypeError: x is undefined' });
+    const typeError = new TypeError('x is undefined');
+    typeError.stack = 'TypeError: x is undefined\n    at render (https://localhost/assets/index-Bx3k.js?v=1:12:34)\n    at commit (https://localhost/assets/vendor-react.js:1:2)';
+    fire(target, 'error', { error: typeError, message: 'Uncaught TypeError: x is undefined', filename: 'https://localhost/assets/index-Bx3k.js?v=1', lineno: 12, colno: 34 });
     fire(target, 'error', { message: 'Script error.' });
-    fire(target, 'unhandledrejection', { reason: new Error('network') });
+    fire(target, 'unhandledrejection', { reason: Object.assign(new Error('network'), { stack: undefined }) });
     fire(target, 'unhandledrejection', { reason: 'plain' });
-    fire(target, 'unhandledrejection', { reason: { message: 'like an error' } });
+    fire(target, 'unhandledrejection', { reason: { message: 'like an error', code: 'PGRST301', name: 'PostgrestError' } });
     await analytics.flush();
     expect(sentEvents(supabase.calls).map(e => [e.name, e.props])).toEqual([
-      ['error', { message: 'TypeError: x is undefined', where: '/event/:id' }],
-      ['error', { message: 'Script error.', where: '/event/:id' }],
-      ['error', { message: 'Error: network', where: '/event/:id' }],
-      ['error', { message: 'plain', where: '/event/:id' }],
-      ['error', { message: 'like an error', where: '/event/:id' }],
+      [
+        'error',
+        {
+          message: 'TypeError: x is undefined',
+          where: '/event/:id',
+          kind: 'exception',
+          type: 'TypeError',
+          stack: 'at render (https://localhost/assets/index-Bx3k.js:12:34)\nat commit (https://localhost/assets/vendor-react.js:1:2)',
+          source: 'https://localhost/assets/index-Bx3k.js:12:34',
+        },
+      ],
+      ['error', { message: 'Script error.', where: '/event/:id', kind: 'exception', type: 'string' }],
+      ['error', { message: 'Error: network', where: '/event/:id', kind: 'rejection', type: 'Error' }],
+      ['error', { message: 'plain', where: '/event/:id', kind: 'rejection', type: 'string' }],
+      ['error', { message: 'PostgrestError: like an error', where: '/event/:id', kind: 'rejection', type: 'PostgrestError', code: 'PGRST301' }],
     ]);
+  });
+
+  it('never sends an empty message: the type says what was thrown', () => {
+    expect(describeError('', 'rejection', '/')).toMatchObject({ message: '(empty string)', type: 'string' });
+    expect(describeError({ message: '' }, 'rejection', '/')).toMatchObject({ message: 'object (empty message)', type: 'object' });
+    expect(describeError({ message: '', name: 'GeolocationPositionError', code: 1 }, 'rejection', '/')).toMatchObject({
+      message: 'GeolocationPositionError (empty message)',
+      type: 'GeolocationPositionError',
+      code: '1',
+    });
+    expect(describeError(new Error(''), 'rejection', '/')).toMatchObject({ message: 'Error (empty message)', type: 'Error' });
+    expect(describeError(undefined, 'rejection', '/')).toMatchObject({ message: 'undefined', type: 'undefined' });
+    expect(describeError(null, 'rejection', '/')).toMatchObject({ message: 'null', type: 'null' });
+    expect(describeError([], 'rejection', '/')).toMatchObject({ message: 'array(0)', type: 'array' });
+    expect(describeError({ status: 500, data: null }, 'rejection', '/')).toMatchObject({ message: 'object{status,data}', type: 'object', code: '500' });
+    expect(describeError(new Event('abort'), 'rejection', '/')).toMatchObject({ message: 'abort event', type: 'Event' });
+    const dom = new DOMException('', 'AbortError');
+    expect(describeError(dom, 'rejection', '/')).toMatchObject({ message: 'AbortError (empty message)', type: 'DOMException' });
+    const hostile = new Proxy({}, { get: () => { throw new Error('no'); }, ownKeys: () => { throw new Error('no'); } });
+    expect(describeError(hostile, 'rejection', '/').message).toBe('unknown');
+  });
+
+  it('keeps emails, query strings and long tokens out of the message and the stack', async () => {
+    expect(redactErrorText('user someone@example.com at https://x.test/a?token=abc&b=1 (eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig)')).toBe(
+      'user [email] at https://x.test/a ([token])',
+    );
+    const { analytics, supabase } = setup();
+    const target = new EventTarget();
+    analytics.captureErrors({ target, where: () => '/' });
+    fire(target, 'unhandledrejection', { reason: new Error('duplicate key someone@example.com') });
+    await analytics.flush();
+    expect(sentEvents(supabase.calls)[0]!.props.message).toBe('Error: duplicate key [email]');
+  });
+
+  it('ignores errors thrown by browser extensions', async () => {
+    const { analytics, supabase } = setup();
+    const target = new EventTarget();
+    analytics.captureErrors({ target, where: () => '/' });
+    fire(target, 'error', { message: "Cannot read properties of undefined (reading 'M_ID')", filename: 'chrome-extension://abcdefghijklmnop/content.js', lineno: 1, colno: 1 });
+    const fromExtension = new TypeError('x');
+    fromExtension.stack = 'TypeError: x\n    at moz-extension://1234/inject.js:1:1';
+    fire(target, 'unhandledrejection', { reason: fromExtension });
+    fire(target, 'unhandledrejection', { reason: 'ours' });
+    await analytics.flush();
+    expect(sentEvents(supabase.calls).map(e => e.props.message)).toEqual(['ours']);
   });
 
   it('cuts the message to 200 characters', async () => {
