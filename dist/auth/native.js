@@ -53,6 +53,10 @@ export const createNativeSignIn = (config) => {
                         // The ID token must be issued for the web client on iOS too.
                         iOSServerClientId: webClientId,
                         mode: 'online',
+                        // Only the ID token is used. Without this, Android asks Google a second time for the
+                        // email and profile scopes after the account sheet: two screens for one sign-in
+                        // (plugin 8.7.13+; older versions ignore it).
+                        skipAuthOnlyAuthorizationAfterSignIn: true,
                     }
                     : undefined,
                 apple: appleEnabled && platform() === 'ios' ? { clientId: config.apple?.bundleId || 'app' } : undefined,
